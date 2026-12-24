@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +46,7 @@ jobs:
           test "${GITHUB_REF_NAME#v}" = "$project_version"
 
   build:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
     needs: test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

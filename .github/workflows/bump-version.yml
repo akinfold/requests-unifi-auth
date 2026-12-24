@@ -17,7 +17,8 @@ on:
 
 jobs:
   bump:
-    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
     permissions:
       contents: write
     steps:
