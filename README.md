@@ -2,268 +2,165 @@
 
 [![PYPI](https://img.shields.io/pypi/v/requests-unifi-auth)](https://pypi.org/project/requests-unifi-auth/) [![coverage](https://akinfold.github.io/requests-unifi-auth/badges/coverage.svg)](https://github.com/akinfold/requests-unifi-auth/actions) [![UniFi Network](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/akinfold/requests-unifi-auth/main/badges/unifi-network.json)](https://github.com/akinfold/requests-unifi-auth/blob/main/COMPATIBILITY.md) [![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/akinfold/requests-unifi-auth/blob/main/LICENSE) [![versions](https://img.shields.io/pypi/pyversions/requests-unifi-auth)](https://pypi.org/project/requests-unifi-auth/) [![CodeFactor](https://www.codefactor.io/repository/github/akinfold/requests-unifi-auth/badge)](https://www.codefactor.io/repository/github/akinfold/requests-unifi-auth) [![Downloads](https://static.pepy.tech/badge/requests-unifi-auth)](https://pepy.tech/project/requests-unifi-auth)
 
-Authentication for the UniFi Controller and UniFi OS Web UI APIs using Python
-Requests. The auth handler manages login cookies, CSRF tokens, and one bounded
-reauthentication attempt.
-
-For a curl-like command-line interface built on this package, see
-[`uictlapi`](https://github.com/akinfold/uictlapi).
+Authenticate requests to the UniFi Web UI API with Python Requests. The handler
+manages session cookies and tokens for cross-site request forgery (CSRF)
+protection. For a command-line client, see
+[uictlapi](https://github.com/akinfold/uictlapi).
 
 ## Installation
 
-Requires Python 3.10 or later.
+Use Python 3.10 or later. pip installs Requests and idna with the package.
 
 ```bash
-pip install requests-unifi-auth
+python -m pip install requests-unifi-auth
 ```
 
-## Examples
+Upgrading from an older version? Check the
+[upgrade notes](https://github.com/akinfold/requests-unifi-auth/blob/main/CHANGELOG.md)
+for changes to Python support, controller addresses, and request retries.
 
-### Read traffic policy-based routes
+## How login works
 
-```pycon
->>> import json
->>> import requests
->>> from requests_unifi_auth import UnifiControllerAuth
->>> auth = UnifiControllerAuth("your_username", "your_password", "controller.example")
->>> resp = requests.get(
-...     "https://controller.example/proxy/network/v2/api/site/default/trafficroutes",
-...     auth=auth,
-... )
->>> print(json.dumps(resp.json(), indent=4))
-[
-    {
-        "_id": "68fd349fcs1d3724f0021e3t",
-        "description": "My Cool Domains Rule",
-        "domains": [
-            {
-                "domain": "example.com",
-                "port_ranges": [],
-                "ports": []
-            }
-        ],
-        "enabled": true,
-        "ip_addresses": [],
-        "ip_ranges": [],
-        "kill_switch_enabled": true,
-        "matching_target": "DOMAIN",
-        "network_id": "78fd3e21c31v5424f0021d25",
-        "next_hop": "",
-        "regions": [],
-        "target_devices": [
-            {
-                "type": "ALL_CLIENTS"
-            }
-        ]
-    },
-    {
-        "_id": "68fd3ff1x31d2224d2023f56",
-        "description": "Yet Another Cool Domain Rule",
-        "domains": [
-            {
-                "domain": "foo.com",
-                "port_ranges": [],
-                "ports": []
-            },
-            {
-                "domain": "bar.com",
-                "port_ranges": [],
-                "ports": []
-            }
-        ],
-        "enabled": true,
-        "ip_addresses": [],
-        "ip_ranges": [],
-        "kill_switch_enabled": false,
-        "matching_target": "DOMAIN",
-        "network_id": "78fd3e21c31v5424f0021d25",
-        "next_hop": "",
-        "regions": [],
-        "target_devices": [
-            {
-                "type": "ALL_CLIENTS"
-            }
-        ]
-    }
-]
+1. Send a request to the configured controller. A `401` challenge triggers a
+   username and password login at `POST /api/auth/login`. A `403` does not.
+2. Login requires HTTP `200` and an unexpired cookie that applies to the login
+   URL. If the controller rejects the login, you get the original `401`.
+3. After login, the handler retries the original request once and returns that
+   response, even if it is another `401`. The cookie may not cover the requested
+   path, and the account still needs permission to use it.
+
+The request body must be replayable. Network errors and unsafe redirects
+can raise exceptions. See [Security and request behavior](https://github.com/akinfold/requests-unifi-auth/blob/main/README.md#security-and-request-behavior)
+before sending writes. The handler implements this Web UI login flow only.
+It has no MFA prompt, API key flow, or alternate login endpoint.
+
+## Read the current user
+
+Replace `controller.example` with your controller's host and optional port.
+Use a dedicated local account with read access to the site. This example
+uses the `default` site and the UniFi OS Network proxy. Check the path and
+site on your controller. Use a trusted HTTPS certificate. For a private
+certificate authority (CA), set `session.verify` to the path of its PEM
+bundle before the first request.
+
+```python
+from getpass import getpass
+
+import requests
+from requests_unifi_auth import UnifiControllerAuth
+
+controller = "controller.example"
+with requests.Session() as session:
+    session.auth = UnifiControllerAuth(
+        input("Username: "), getpass("Password: "), controller
+    )
+    response = session.get(
+        f"https://{controller}/proxy/network/api/s/default/self",
+        timeout=(5, 30),
+    )
+    response.raise_for_status()
+    if response.status_code != 200:
+        raise RuntimeError(f"Unexpected HTTP status {response.status_code}")
+    print("HTTP 200")
 ```
 
-### Update traffic policy-based route
+The example prints only the status. A successful response from a public
+endpoint alone cannot confirm that login worked. The timeout allows five
+seconds to connect and 30 seconds between reads. Login and retry can each
+take additional time.
 
-```pycon
->>> import json
->>> import requests
->>> from requests_unifi_auth import UnifiControllerAuth
->>> s = requests.Session()
->>> s.auth = UnifiControllerAuth("your_username", "your_password", "controller.example")
->>> resp = s.get(
-...     "https://controller.example/proxy/network/v2/api/site/default/trafficroutes"
-... )
->>> rules = resp.json()
->>> updated_rule = rules[0]
->>> updated_rule["domains"].append({"domain": "test.com", "port_ranges": [], "ports": []})
->>> resp = s.put(
-...     "https://controller.example/proxy/network/v2/api/site/default/trafficroutes/68fd349fcs1d3724f0021e3t",
-...     json=updated_rule,
-... )
->>> print(json.dumps(resp.json(), indent=4))
-{
-    "_id": "68fd349fcs1d3724f0021e3t",
-    "description": "My Cool Domains Rule",
-    "domains": [
-        {
-            "domain": "example.com",
-            "port_ranges": [],
-            "ports": []
-        },
-        {
-            "domain": "test.com", 
-            "port_ranges": [], 
-            "ports": []
-        }
-    ],
-    "enabled": true,
-    "ip_addresses": [],
-    "ip_ranges": [],
-    "kill_switch_enabled": true,
-    "matching_target": "DOMAIN",
-    "network_id": "78fd3e21c31v5424f0021d25",
-    "next_hop": "",
-    "regions": [],
-    "target_devices": [
-        {
-            "type": "ALL_CLIENTS"
-        }
-    ]
-}
-```
+For a write example, see [Add a domain to a traffic route](https://github.com/akinfold/requests-unifi-auth/blob/main/docs/traffic-routes.md).
+It reads the rule by ID and asks for confirmation before changing it.
 
 ## Security and request behavior
 
-`controller_netloc` is an authority, such as `controller.example`,
-`controller.example:8443`, or `[2001:db8::10]:8443`. HTTPS is the default and
-the login URL is derived only from this configured authority. Hostname case,
-IDNA, bracketed IPv6, and default ports are normalized before comparison.
+### Controller address and TLS
 
-The handler sends managed cookies and CSRF tokens only to that exact origin.
-It rejects cross-origin and HTTPS-to-HTTP redirects with
-`UnsafeRedirectError`. A same-origin redirect is followed only before the auth
-handler has any cookie or CSRF state, and only when neither the request nor the
-redirect response carries that state. After the first successful login, every
-redirect for that auth instance is rejected, including redirects from later
-requests. This check also raises when the caller uses `allow_redirects=False`,
-because a bare Requests `AuthBase` hook cannot observe that option or safely
-replace the session cookie jar during later redirect processing. Send a new
-request to the inspected target if your controller relies on that flow.
+Pass `controller_netloc` as `host[:port]`, without a scheme, path, or user
+information. Examples include `controller.example`, `controller.example:8443`,
+and `[2001:db8::10]:8443`. The login URL comes from this configuration.
+The origin must match the scheme, host, and effective port. The handler
+normalizes hostname case, IDNA names, bracketed IPv6 addresses, and default
+ports. It sends its cookies and CSRF token only to that origin.
 
-Response hooks registered after this auth handler are trusted not to rewrite
-the response URL or `Location` header. An `AuthBase` hook cannot revalidate a
-target changed by a later hook. The internal login response is never exposed in
-`Response.history`; on an outer redirect chain, Requests may also omit the
-challenged `401` handled internally. Do not use `Response.history` as an audit
-log of authentication attempts.
+HTTPS is the default. To trust a private certificate authority, set
+`session.verify = "/path/to/controller-ca.pem"`. Setting `verify=False`
+keeps encryption but disables server identity checks. Plain HTTP requires
+both `scheme="http"` and `allow_insecure_http=True` on `UnifiControllerAuth`.
+This exposes the password in transit. Use it only in an isolated test
+environment with disposable credentials.
 
-Plaintext HTTP authentication requires both explicit settings:
+### Redirects
 
-```python
-auth = UnifiControllerAuth(
-    "user",
-    "password",
-    "controller.example",
-    scheme="http",
-    allow_insecure_http=True,
-)
-```
+The handler raises `UnsafeRedirectError` for redirects to another origin,
+including HTTPS to HTTP. Before login it allows a same-origin redirect only
+if the handler, request, and redirect response carry no cookie or CSRF state.
+A response that sets or deletes a cookie also counts. After the first
+successful login, the handler rejects every redirect for that instance,
+including redirects on later requests.
 
-This sends the password without transport encryption. Use it only in an
-isolated test environment. `verify=False` is different: it keeps encryption
-but disables server identity verification. Prefer a trusted certificate or a
-CA bundle:
+These checks run even with `allow_redirects=False`. A Requests authentication
+hook cannot see that option or safely replace the session cookie jar during
+redirect processing. Inspect the destination and send a separate request if
+appropriate. Later response hooks must leave the response URL and `Location`
+intact because the handler cannot recheck changes they make.
 
-```python
-session = requests.Session()
-session.verify = "/path/to/controller-ca.pem"
-session.auth = UnifiControllerAuth("user", "password", "controller.example")
-```
+### Retries and session state
 
-The handler retries a challenged request at most once. It rewinds seekable
-bodies to their original position and raises Requests'
-`UnrewindableBodyError` before retrying a generator or another body that cannot
-be replayed safely. Authentication state is synchronized across concurrent
-requests, but Requests does not guarantee that arbitrary concurrent use of one
-`Session` is thread-safe.
+The handler rewinds seekable bodies to their starting position. A generator
+or other body that cannot be replayed raises `requests.exceptions.UnrewindableBodyError`
+before a retry. If a write times out, check the controller before sending it again.
+
+The handler synchronizes authentication state and can share a login result
+across concurrent requests. Requests does not guarantee that sharing one
+`Session` across threads is safe.
+
+`Response.history` excludes the internal login response. Requests may also
+omit the handled `401` from a redirect chain. Do not rely on history to count
+logins. Exceptions can reference requests containing credentials. Keep
+request bodies, cookies, tokens, and raw tracebacks private.
+
+### Python API
+
+For normal use, assign `UnifiControllerAuth(username, password, controller_netloc)`
+to `Session.auth`. Requests calls the handler and registers its response hook
+automatically. Use `auth.is_controller_url(url)` to check an origin.
+
+The following methods support the Requests integration. You do not need to
+call them around a session request.
+
+| Method | Effect and return value |
+| --- | --- |
+| `prepare_request(request)` | Updates cookies and headers in place. Removes any supplied `X-CSRF-Token` and sets the stored token only for the controller and methods other than `GET`, `HEAD`, and `OPTIONS`. Returns `None`. |
+| `set_cookie(response)` | Merges controller cookies and CSRF state. Returns `True` only if the controller response has cookies. A token can change even when it returns `False`. |
+| `update_csrf_token(response)` | Returns `True` if the controller sent `X-Updated-CSRF-Token`. An empty value clears the token. |
+| `authorize(response, **kwargs)` | Consumes and closes a controller response, then attempts login or reuses a concurrent result. Returns a success flag. Transport errors can propagate. |
+| `handle_401(response, **kwargs)` | Processes the response, checks redirects, and returns the original response or the single retry response. |
 
 ## Compatibility
 
-See [COMPATIBILITY.md](COMPATIBILITY.md) for live end-to-end results against real UniFi
-controllers.
+A complete read-only run can update the local [compatibility matrix](https://github.com/akinfold/requests-unifi-auth/blob/main/COMPATIBILITY.md).
+If you enable writes, the temporary group and cleanup checks must also pass.
+A row marked only `e2e` leaves the mode unknown. The badge shows the highest
+passing Network version in the table. These results cover the library's
+authentication checks. Traffic routes and the CLI need separate checks.
 
 ## Live end-to-end tests
 
-These tests talk to a real controller on your LAN. They are skipped in CI and in a default
-`pytest` run (`-m "not e2e"`).
+Start with the [offline tests](https://github.com/akinfold/requests-unifi-auth/blob/main/docs/testing.md#run-the-offline-suite).
+Before you use the [example configuration](https://github.com/akinfold/requests-unifi-auth/blob/main/e2e.config.example.env),
+read the [live test setup](https://github.com/akinfold/requests-unifi-auth/blob/main/docs/testing.md#prepare-for-live-tests).
+The template and setup prompt default to disabled certificate verification.
+Use a trusted certificate and set `UNIFI_E2E_VERIFY_SSL=true`. Start with
+`UNIFI_E2E_SKIP_WRITE=true`. Review the matrix and badge changes before
+committing them.
 
-### 1. Create a dedicated controller account
+## Report a problem
 
-In UniFi OS → Admins / Users, add a **local** user used only for these tests (do not use your
-owner / Super Admin account):
-
-- Username example: `e2e-requests-unifi-auth`
-- Role: a least-privilege Network application role for the site under test
-  (currently `default`) that can create, update, and delete user groups
-- Do not grant Owner / Super Admin, SSH, or access to Protect / Access / Talk unless you must
-- Use a long random password stored only in the config file (or a password manager)
-
-The generated config disables writes. Set `UNIFI_E2E_ENABLE_WRITE=true` only
-when the account and controller are suitable for a temporary, unassigned user
-group. The test creates and renames one uniquely named group, then deletes it
-and verifies that it is absent. A failed or unverifiable cleanup fails the run.
-
-### 2. Create the credentials file (outside the git tree)
-
-Do **not** put passwords inside the repository clone or in cloud-synced folders.
-
-Interactive setup (prompts for host, username, password, TLS and write-test flags):
-
-```bash
-chmod +x scripts/init_e2e_config.sh
-./scripts/init_e2e_config.sh
-```
-
-The script writes `~/.config/requests-unifi-auth/e2e.env` with mode `600` (or
-`$XDG_CONFIG_HOME/requests-unifi-auth/e2e.env`). To use another path:
-
-```bash
-UNIFI_E2E_CONFIG=/absolute/path/to/e2e.env ./scripts/init_e2e_config.sh
-```
-
-Optional overrides after the file exists:
-
-- Environment variables with the same `UNIFI_E2E_*` names override values from the file
-- Template without secrets: [`e2e.config.example.env`](e2e.config.example.env)
-
-### 3. Run the live suite
-
-From the repository root, use the project virtualenv (so `pytest` is on `PATH`):
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[test]"
-pytest -m e2e
-```
-
-Without activating the venv:
-
-```bash
-.venv/bin/pip install -e ".[test]"
-.venv/bin/pytest -m e2e
-```
-
-`COMPATIBILITY.md` is updated only when the complete required suite passes with
-`UNIFI_E2E_ENABLE_WRITE=true`, including cleanup. A read-only or selected run
-does not publish a full compatibility result. Commit the matrix update only
-when you want to publish it.
-On failure, redacted diagnostics are written to `e2e-diagnostics.md` — attach that file when
-opening a GitHub issue (use the **E2E failure** template). Never paste passwords, cookies, or
-raw CSRF tokens.
+- [Report a bug](https://github.com/akinfold/requests-unifi-auth/issues/new?template=bug.md) or
+  [report a live test failure](https://github.com/akinfold/requests-unifi-auth/issues/new?template=e2e-failure.md).
+  Include versions, synthetic steps, and the expected and actual status.
+  Keep configuration files, screenshots, raw output, and diagnostics private.
+- [Report a potential vulnerability privately](https://github.com/akinfold/requests-unifi-auth/security/advisories/new).
+  See the [security policy](https://github.com/akinfold/requests-unifi-auth/blob/main/SECURITY.md)
+  for what to include.

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "requests-unifi-auth"
 version = "0.3.0"
-description = "Ubiquiti Unifi Controller API authorization class for python requests library. Takes care of authentication and CSRF handling."
+description = "Authenticate requests to the UniFi Web UI API with Python Requests. The handler manages session cookies and CSRF tokens."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -24,6 +24,11 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/akinfold/requests-unifi-auth"
 Source = "https://github.com/akinfold/requests-unifi-auth"
+Documentation = "https://github.com/akinfold/requests-unifi-auth/blob/main/README.md"
+Compatibility = "https://github.com/akinfold/requests-unifi-auth/blob/main/COMPATIBILITY.md"
+Changelog = "https://github.com/akinfold/requests-unifi-auth/blob/main/CHANGELOG.md"
+Issues = "https://github.com/akinfold/requests-unifi-auth/issues"
+Security = "https://github.com/akinfold/requests-unifi-auth/blob/main/SECURITY.md"
 
 [project.optional-dependencies]
 test = [
