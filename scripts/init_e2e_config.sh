@@ -2,11 +2,27 @@
 # Interactively create ~/.config/requests-unifi-auth/e2e.env (outside the git tree).
 set -euo pipefail
 
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/requests-unifi-auth"
-CONFIG_FILE="${UNIFI_E2E_CONFIG:-$CONFIG_DIR/e2e.env}"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+loader_path="$script_dir/../tests/e2e/config.py"
+CONFIG_FILE="$(python3 - "$loader_path" <<'PYTHON'
+import os
+import runpy
+import sys
+
+try:
+    print(runpy.run_path(sys.argv[1])["profile_path"](os.environ))
+except ValueError:
+    raise SystemExit("Invalid e2e profile path") from None
+PYTHON
+)"
 CONFIG_PARENT="$(dirname -- "$CONFIG_FILE")"
 
 umask 077
+
+if [[ -L "$CONFIG_FILE" || ( -e "$CONFIG_FILE" && ! -f "$CONFIG_FILE" ) ]]; then
+  echo "The e2e profile must be a regular file." >&2
+  exit 1
+fi
 
 if [[ -t 0 ]]; then
   :
@@ -29,11 +45,6 @@ fi
 if [[ ! -d "$CONFIG_PARENT" ]]; then
   mkdir -p -- "$CONFIG_PARENT"
   chmod 700 -- "$CONFIG_PARENT"
-fi
-
-if [[ -L "$CONFIG_FILE" ]]; then
-  echo "Refusing to replace symlink at $CONFIG_FILE." >&2
-  exit 1
 fi
 
 echo "Live e2e credentials (values are written only to $CONFIG_FILE)."
@@ -60,11 +71,23 @@ while true; do
   echo "Passwords do not match; try again." >&2
 done
 
-read -r -p "Verify TLS certificates? (UNIFI_E2E_VERIFY_SSL) [false]: " verify_ssl
-verify_ssl="${verify_ssl:-false}"
+read -r -p "Verify TLS certificates? (UNIFI_E2E_VERIFY_SSL) [true]: " verify_ssl
+verify_ssl="${verify_ssl:-true}"
 
 read -r -p "Enable disposable write test? (UNIFI_E2E_ENABLE_WRITE) [false]: " enable_write
 enable_write="${enable_write:-false}"
+
+for flag in "$verify_ssl" "$enable_write"; do
+  case "$flag" in
+    1|true|yes|on|0|false|no|off) ;;
+    *) echo "Invalid boolean setting; profile was not written." >&2; exit 1 ;;
+  esac
+done
+case "$verify_ssl" in
+  0|false|no|off) echo "Warning: TLS certificate verification is disabled." >&2 ;;
+esac
+
+read -r -p "CA bundle PEM path (optional, UNIFI_E2E_CA_BUNDLE): " ca_bundle
 
 dotenv_quote() {
   local value="$1"
@@ -82,11 +105,24 @@ trap 'rm -f -- "$config_tmp"' EXIT
   printf 'UNIFI_E2E_PASSWORD='; dotenv_quote "$password"; printf '\n'
   printf 'UNIFI_E2E_VERIFY_SSL='; dotenv_quote "$verify_ssl"; printf '\n'
   printf 'UNIFI_E2E_ENABLE_WRITE='; dotenv_quote "$enable_write"; printf '\n'
+  printf 'UNIFI_E2E_CA_BUNDLE='; dotenv_quote "$ca_bundle"; printf '\n'
 } >"$config_tmp"
+# Validate through the same loader as pytest before replacing the profile.
+python3 - "$loader_path" "$config_tmp" <<'PYTHON'
+import runpy
+import sys
+from pathlib import Path
+
+loader = runpy.run_path(sys.argv[1])
+try:
+    loader["load_e2e_settings"](env={}, config_path=Path(sys.argv[2]))
+except (ValueError, OSError):
+    raise SystemExit("Invalid e2e profile; destination was not changed") from None
+PYTHON
 chmod 600 "$config_tmp"
 mv -f -- "$config_tmp" "$CONFIG_FILE"
 trap - EXIT
 
 echo
 echo "Wrote $CONFIG_FILE (mode 600)."
-echo "Run: pytest -m e2e"
+echo "Pass this same UNIFI_E2E_CONFIG path to pytest -m e2e."

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import platform
+import os
+import tempfile
 import re
 import sys
 from dataclasses import dataclass, field
@@ -17,6 +18,93 @@ from requests_unifi_auth import __version__ as PACKAGE_VERSION
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIAGNOSTICS_PATH = REPO_ROOT / "e2e-diagnostics.md"
+
+_VERSION_RE = re.compile(r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}\Z")
+_ALLOWED_PATHS = {
+    "/api/auth/login",
+    "/api/system",
+    "/proxy/network/api/s/default/self",
+    "/proxy/network/api/s/default/stat/sysinfo",
+    "/proxy/network/api/s/default/stat/device",
+    "/proxy/network/api/s/default/rest/usergroup",
+}
+_ALLOWED_LABELS = {
+    "probe sysinfo",
+    "probe system",
+    "probe gateway",
+    "request",
+    "response",
+    "authenticated GET",
+    "authenticated GET after possible 401 login",
+    "first authenticated GET",
+    "second authenticated GET",
+    "GET with bad password",
+    "GET before CSRF check",
+    "disposable write preflight",
+    "disposable write create",
+    "disposable write create verification",
+    "disposable write update",
+    "disposable write update verification",
+    "disposable write cleanup discovery",
+    "disposable write cleanup delete",
+    "disposable write cleanup verification",
+}
+_ALLOWED_NOTES = {
+    "login-on-401 path produced an authenticated response",
+    "second GET reused authentication without another login",
+    "bad password left session unauthenticated",
+    "controller returned x-updated-csrf-token on GET",
+    "X-CSRF-Token attached to prepared POST",
+    "no CSRF token after login/GET; POST correctly omits X-CSRF-Token",
+    "disposable write cleanup could not be verified",
+}
+_ALLOWED_ERRORS = {
+    "RuntimeError",
+    "ValueError",
+    "AssertionError",
+    "OSError",
+    "Timeout",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "ConnectionError",
+    "SSLError",
+    "HTTPError",
+    "RequestException",
+    "JSONDecodeError",
+    "redacted diagnostic message",
+}
+
+
+def sanitize_version(value: Any) -> str:
+    """Return a bounded numeric version or an explicit unavailable marker."""
+    return (
+        value if isinstance(value, str) and _VERSION_RE.fullmatch(value) else "unknown"
+    )
+
+
+def _safe_path(value: str) -> str:
+    if value in _ALLOWED_PATHS:
+        return value
+    prefix = "/proxy/network/api/s/default/rest/usergroup/"
+    if (
+        value.startswith(prefix)
+        and value[len(prefix) :]
+        and "/" not in value[len(prefix) :]
+    ):
+        return prefix + "{object_id}"
+    return "unknown route"
+
+
+def _safe_label(value: str) -> str:
+    return value if value in _ALLOWED_LABELS else "operation"
+
+
+def _safe_method(value: str) -> str:
+    return (
+        value
+        if value in {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+        else "unknown"
+    )
 
 
 @dataclass
@@ -49,9 +137,9 @@ class DiagnosticsCollector:
         parsed = urlparse(response.url)
         self.steps.append(
             HttpStep(
-                label=label,
-                method=response.request.method or "",
-                path=parsed.path or "/",
+                label=_safe_label(label),
+                method=_safe_method(response.request.method or ""),
+                path=_safe_path(parsed.path or "/"),
                 status_code=response.status_code,
                 request_header_flags=_header_presence(response.request.headers),
                 response_header_flags=_header_presence(response.headers),
@@ -68,9 +156,9 @@ class DiagnosticsCollector:
         parsed = urlparse(url)
         self.steps.append(
             HttpStep(
-                label=label,
-                method=method,
-                path=parsed.path or "/",
+                label=_safe_label(label),
+                method=_safe_method(method),
+                path=_safe_path(parsed.path or "/"),
                 status_code=None,
                 request_header_flags={},
                 response_header_flags={},
@@ -78,7 +166,9 @@ class DiagnosticsCollector:
                 # Exception messages are arbitrary third-party text and may embed
                 # credentials, headers, or response bodies. The exception class is
                 # sufficient for a public diagnostic artifact.
-                error=type(exc).__name__,
+                error=type(exc).__name__
+                if type(exc).__name__ in _ALLOWED_ERRORS
+                else "exception",
             )
         )
 
@@ -87,33 +177,38 @@ class DiagnosticsCollector:
             "# e2e diagnostics (redacted)",
             "",
             f"- Generated (UTC): {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
-            f"- Package: requests-unifi-auth {PACKAGE_VERSION}",
-            f"- Python: {sys.version.split()[0]} ({platform.system()} {platform.release()})",
-            f"- requests: {requests.__version__}",
+            f"- Package: requests-unifi-auth {sanitize_version(PACKAGE_VERSION)}",
+            f"- Python: {sanitize_version(sys.version.split()[0])}",
+            f"- requests: {sanitize_version(requests.__version__)}",
             f"- Controller host: {_redact_host(self.controller_host)}",
-            f"- UniFi Network (probed): {_sanitize_error(self.network_version or 'unknown')}",
-            f"- UniFi OS (probed): {_sanitize_error(self.os_version or 'unknown')}",
+            f"- UniFi Network (probed): {sanitize_version(self.network_version)}",
+            f"- UniFi OS (probed): {sanitize_version(self.os_version)}",
             "",
             "## Notes",
             "",
         ]
         if self.notes:
-            lines.extend(f"- {_sanitize_error(note)}" for note in self.notes)
+            lines.extend(
+                f"- {note if note in _ALLOWED_NOTES else 'redacted diagnostic note'}"
+                for note in self.notes[:100]
+            )
         else:
             lines.append("- (none)")
+        if len(self.notes) > 100:
+            lines.append("- Additional notes omitted (limit: 100).")
         lines.extend(["", "## HTTP steps", ""])
         if not self.steps:
             lines.append("(no steps recorded)")
-        for index, step in enumerate(self.steps, start=1):
-            lines.append(f"### {index}. {_sanitize_error(step.label)}")
+        for index, step in enumerate(self.steps[:200], start=1):
+            lines.append(f"### {index}. {_safe_label(step.label)}")
             lines.append("")
+            lines.append(f"- {_safe_method(step.method)} `{_safe_path(step.path)}`")
             lines.append(
-                f"- {_sanitize_error(step.method)} `{_sanitize_error(step.path)}`"
+                f"- status: {step.status_code if isinstance(step.status_code, int) and 100 <= step.status_code <= 599 else 'n/a'}"
             )
             lines.append(
-                f"- status: {step.status_code if step.status_code is not None else 'n/a'}"
+                f"- body_length: {step.body_length if isinstance(step.body_length, int) and step.body_length >= 0 else 0}"
             )
-            lines.append(f"- body_length: {step.body_length}")
             lines.append(
                 f"- request headers present: {_format_flags(step.request_header_flags)}"
             )
@@ -121,8 +216,12 @@ class DiagnosticsCollector:
                 f"- response headers present: {_format_flags(step.response_header_flags)}"
             )
             if step.error:
-                lines.append(f"- error: `{step.error}`")
+                lines.append(
+                    f"- error: `{step.error if step.error in _ALLOWED_ERRORS else 'exception'}`"
+                )
             lines.append("")
+        if len(self.steps) > 200:
+            lines.extend(["Additional HTTP steps omitted (limit: 200).", ""])
         lines.extend(
             [
                 "## How to report",
@@ -135,17 +234,26 @@ class DiagnosticsCollector:
         return "\n".join(lines)
 
     def write(self, path: Path = DIAGNOSTICS_PATH) -> Path:
-        path.write_text(self.render_markdown(), encoding="utf-8")
+        content = self.render_markdown()
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".e2e-diagnostics-", dir=path.parent
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as target:
+                target.write(content)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
         return path
 
     def issue_body(self) -> str:
         return (
             "## Environment\n\n"
-            f"- requests-unifi-auth: `{PACKAGE_VERSION}`\n"
-            f"- Python: `{sys.version.split()[0]}`\n"
-            f"- OS: `{platform.system()} {platform.release()}`\n"
-            f"- UniFi Network: `{_sanitize_error(self.network_version or 'unknown')}`\n"
-            f"- UniFi OS: `{_sanitize_error(self.os_version or 'unknown')}`\n\n"
+            f"- requests-unifi-auth: `{sanitize_version(PACKAGE_VERSION)}`\n"
+            f"- Python: `{sanitize_version(sys.version.split()[0])}`\n"
+            f"- UniFi Network: `{sanitize_version(self.network_version)}`\n"
+            f"- UniFi OS: `{sanitize_version(self.os_version)}`\n\n"
             "## Diagnostics\n\n"
             "```markdown\n"
             f"{self.render_markdown()}\n"
@@ -173,7 +281,16 @@ def _format_flags(flags: Dict[str, bool]) -> str:
     if not flags:
         return "(none)"
     return ", ".join(
-        f"{name}={'yes' if present else 'no'}" for name, present in flags.items()
+        f"{name}={'yes' if present else 'no'}"
+        for name, present in flags.items()
+        if name
+        in {
+            "cookie",
+            "set-cookie",
+            "x-csrf-token",
+            "x-updated-csrf-token",
+            "content-type",
+        }
     )
 
 

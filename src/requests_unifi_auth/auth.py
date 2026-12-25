@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import threading
+import time
 from functools import partial
 from typing import Optional, Union
 from urllib.parse import urljoin, urlsplit
 
 import idna
-from requests import PreparedRequest, Request, Response
+from requests import PreparedRequest, Request, Response, exceptions
 from requests.auth import AuthBase
 from requests.cookies import (
     RequestsCookieJar,
@@ -72,6 +74,16 @@ class UnifiControllerAuth(AuthBase):
     and the response does not set, rotate, or delete that state.
     Response hooks must not change redirect targets after this auth hook runs.
     The state lock does not make a shared Requests Session thread-safe.
+
+    Service responses (401 challenges, login replies, and rejected redirects)
+    are limited to ``max_service_response_bytes`` decoded bytes (default 1 MiB).
+    Returned challenges within that limit remain readable. The positive finite
+    ``service_response_timeout`` (default 30 seconds) bounds each service body's
+    read time between chunks. Configure a Requests network timeout too: an
+    already blocked socket read cannot be interrupted by this deadline.
+    Final application responses keep the caller's streaming behavior.
+    Login failures preserve standard Requests transport error categories but
+    omit remote messages, requests, responses, and exception chains.
     """
 
     AUTH_URL = "/api/auth/login"
@@ -86,6 +98,8 @@ class UnifiControllerAuth(AuthBase):
         *,
         scheme: str = "https",
         allow_insecure_http: bool = False,
+        max_service_response_bytes: int = 1024 * 1024,
+        service_response_timeout: float = 30.0,
     ) -> None:
         if not isinstance(controller_netloc, str) or any(
             char in controller_netloc for char in "/?#@"
@@ -95,6 +109,21 @@ class UnifiControllerAuth(AuthBase):
             raise ValueError("The controller scheme must be https or http")
         if scheme == "http" and not allow_insecure_http:
             raise ValueError("HTTP requires allow_insecure_http=True")
+        if (
+            isinstance(max_service_response_bytes, bool)
+            or not isinstance(max_service_response_bytes, int)
+            or max_service_response_bytes < 1
+        ):
+            raise ValueError("max_service_response_bytes must be a positive integer")
+        if (
+            isinstance(service_response_timeout, bool)
+            or not isinstance(service_response_timeout, (int, float))
+            or not math.isfinite(service_response_timeout)
+            or service_response_timeout <= 0
+        ):
+            raise ValueError("service_response_timeout must be positive and finite")
+        self.max_service_response_bytes = max_service_response_bytes
+        self.service_response_timeout = service_response_timeout
         self._origin = _origin(f"{scheme}://{controller_netloc}")
         _, host, port = self._origin
         authority = f"[{host}]" if ":" in host else host
@@ -120,12 +149,50 @@ class UnifiControllerAuth(AuthBase):
         except (ValueError, TypeError, UnicodeError):
             return False
 
-    @staticmethod
-    def _consume_close(response: Response) -> None:
+    def _consume_close(self, response: Response) -> None:
+        """Cache a bounded decoded service response and release its connection."""
+        deadline = time.monotonic() + self.service_response_timeout
         try:
-            _ = response.content
+            if response._content_consumed:
+                if len(response.content) > self.max_service_response_bytes:
+                    raise RequestException("Service response exceeds the byte limit")
+                return
+            chunks = []
+            size = 0
+            # Bound each decoded chunk as well as the accumulated body.
+            chunk_size = min(8192, self.max_service_response_bytes + 1)
+            for chunk in response.iter_content(chunk_size=chunk_size):
+                if time.monotonic() >= deadline:
+                    raise exceptions.Timeout("Service response exceeded the time limit")
+                size += len(chunk)
+                if size > self.max_service_response_bytes:
+                    raise RequestException("Service response exceeds the byte limit")
+                chunks.append(chunk)
+            if time.monotonic() >= deadline:
+                raise exceptions.Timeout("Service response exceeded the time limit")
+            response._content = b"".join(chunks)
+            response._content_consumed = True
         finally:
             response.close()
+
+    @staticmethod
+    def _login_failure_type(error: Exception):
+        # Store a bounded category, never an exception retaining credentials.
+        for category in (
+            exceptions.SSLError,
+            exceptions.ConnectTimeout,
+            exceptions.ReadTimeout,
+            exceptions.Timeout,
+            exceptions.ProxyError,
+            exceptions.ConnectionError,
+            exceptions.ChunkedEncodingError,
+            exceptions.ContentDecodingError,
+            RequestException,
+            ValueError,
+        ):
+            if isinstance(error, category):
+                return category
+        return RequestException
 
     @staticmethod
     def _response_cookie_names(response: Response) -> set:
@@ -195,16 +262,26 @@ class UnifiControllerAuth(AuthBase):
         return False
 
     def authorize(self, response: Response, **kwargs) -> bool:
-        """Log in once for the request's generation and share its result."""
+        """Log in once for the request's generation and share a safe result."""
         generation = kwargs.pop("_generation", None)
         if not self.is_controller_url(response.url):
             return False
         self._consume_close(response)
         with self._lock:
-            if generation is not None and generation != self._generation:
-                if self._login_error is not None:
-                    raise self._login_error
-                return self._login_success
+            if generation is None or generation == self._generation:
+                self._perform_login(response.connection, kwargs)
+            category = self._login_error
+            success = self._login_success
+        # Raising outside the handler avoids retaining the credential-bearing
+        # exception through __context__, including for the first caller.
+        if category is not None:
+            raise category("Controller login failed")
+        return success
+
+    def _perform_login(self, connection, kwargs) -> None:
+        self._login_success = False
+        self._login_error = None
+        try:
             auth_request = Request(
                 self.AUTH_METHOD,
                 self.controller_origin + self.AUTH_URL,
@@ -215,43 +292,38 @@ class UnifiControllerAuth(AuthBase):
                     "rememberMe": False,
                 },
             ).prepare()
-            self._login_success = False
-            self._login_error = None
+            options = dict(kwargs, stream=True)
+            auth_response = connection.send(auth_request, **options)
             try:
-                auth_response = response.connection.send(auth_request, **kwargs)
-                try:
-                    # Never expose the login request's password body in history.
-                    _ = auth_response.content
-                    jar = (
-                        auth_response.cookies.copy()
-                        if auth_response.cookies is not None
-                        else RequestsCookieJar()
-                    )
-                    jar.clear_expired_cookies()
-                    valid = (
-                        auth_response.status_code == 200
-                        and self.is_controller_url(auth_response.url)
-                        and bool(get_cookie_header(jar, auth_request))
-                    )
-                    token = auth_response.headers.get("x-updated-csrf-token") or None
-                finally:
-                    auth_response.close()
-                if valid:
-                    if self._cookies is not None:
-                        self._managed_cookie_names.update(
-                            cookie.name for cookie in self._cookies
-                        )
-                    self._managed_cookie_names.update(cookie.name for cookie in jar)
-                    self._cookies, self._csrf_token = jar, token
-                    self._login_success = True
-                    self._has_logged_in = True
-                return self._login_success
-            except Exception as error:
-                self._login_error = error
-                raise
+                self._consume_close(auth_response)
+                jar = (
+                    auth_response.cookies.copy()
+                    if auth_response.cookies is not None
+                    else RequestsCookieJar()
+                )
+                jar.clear_expired_cookies()
+                valid = (
+                    auth_response.status_code == 200
+                    and self.is_controller_url(auth_response.url)
+                    and bool(jar)
+                )
+                token = auth_response.headers.get("x-updated-csrf-token") or None
             finally:
-                # Failed attempts advance too, so waiters share the failure.
-                self._generation += 1
+                auth_response.close()
+            if valid:
+                if self._cookies is not None:
+                    self._managed_cookie_names.update(
+                        cookie.name for cookie in self._cookies
+                    )
+                self._managed_cookie_names.update(cookie.name for cookie in jar)
+                self._cookies, self._csrf_token = jar, token
+                self._login_success = True
+                self._has_logged_in = True
+        except Exception as error:
+            self._login_error = self._login_failure_type(error)
+        finally:
+            # Failed attempts advance too, so waiters share the failure category.
+            self._generation += 1
 
     def _check_redirect(self, response: Response, after_retry: bool = False) -> None:
         if not response.is_redirect:
@@ -333,7 +405,12 @@ class UnifiControllerAuth(AuthBase):
             return response
         # Adapter.send does not dispatch hooks. Keep the shared list intact so
         # Session continues with the next user hook exactly once.
-        self.prepare_request(retry_request)
+        with self._lock:
+            probe = retry_request.copy()
+            probe.headers.pop("Cookie", None)
+            if not get_cookie_header(self._cookies, probe):
+                return response
+            self.prepare_request(retry_request)
         generation = retry_request._unifi_generation
         retry_response = response.connection.send(retry_request, **kwargs)
         retry_response.request = retry_request

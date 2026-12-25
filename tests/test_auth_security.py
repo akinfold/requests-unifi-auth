@@ -1,3 +1,4 @@
+import gzip
 import io
 import json
 import threading
@@ -434,7 +435,8 @@ def test_login_uses_canonical_origin_and_preserves_transport_options():
     )
     assert adapter.sent[1][0] == ORIGIN + "/api/auth/login"
     assert json.loads(adapter.sent[1][2])["username"] == "synthetic-user"
-    assert adapter.options[0] == adapter.options[1] == adapter.options[2]
+    assert adapter.options[0] == adapter.options[2]
+    assert adapter.options[1] == dict(adapter.options[0], stream=True)
 
 
 @pytest.mark.parametrize(
@@ -562,7 +564,7 @@ def test_login_cookie_parse_exception_closes_response():
         return response
 
     adapter.send = send
-    with pytest.raises(ValueError, match="cookie parse"):
+    with pytest.raises(ValueError, match="Controller login failed"):
         session.get(ORIGIN + "/resource")
     assert adapter.responses[1].raw.released
     assert auth._cookies is None
@@ -734,7 +736,7 @@ def test_concurrent_challenges_share_one_login_transaction(outcome):
         if outcome == "exception":
             for future in futures:
                 with pytest.raises(
-                    requests.exceptions.ConnectionError, match="synthetic login failure"
+                    requests.exceptions.ConnectionError, match="Controller login failed"
                 ):
                     future.result(timeout=5)
         else:
@@ -793,12 +795,26 @@ def test_late_response_cookie_name_is_contained_to_controller_origin():
     assert "late_session=LATE" not in adapter.sent[-1][1].get("Cookie", "")
 
 
-def test_real_adapter_reuses_a_single_connection_pool_slot(monkeypatch):
+@pytest.mark.parametrize("outcome", ["success", "challenge_limit", "login_limit"])
+def test_real_adapter_reuses_a_single_connection_pool_slot(monkeypatch, outcome):
     import urllib3
     from requests.adapters import HTTPAdapter
 
     pool = urllib3.HTTPConnectionPool("ctrl.example", maxsize=1, block=True)
-    specifications = iter([reply(401), reply(cookie="session=NEW; Path=/"), reply()])
+    large_reply = reply(
+        401 if outcome == "challenge_limit" else 200,
+        cookie="session=NEW; Path=/",
+        payload=gzip.compress(b"x" * 65),
+    )
+    large_reply[1].append(("Content-Encoding", "gzip"))
+    initial = {
+        "success": [reply(401), reply(cookie="session=NEW; Path=/"), reply()],
+        "challenge_limit": [large_reply],
+        "login_limit": [reply(401), large_reply],
+    }[outcome]
+    specifications = iter(
+        initial + [reply(401), reply(cookie="session=NEW; Path=/"), reply()]
+    )
     connections = []
 
     def urlopen(method, url, **kwargs):
@@ -832,10 +848,234 @@ def test_real_adapter_reuses_a_single_connection_pool_slot(monkeypatch):
     session = requests.Session()
     session.trust_env = False
     session.mount("https://", adapter)
-    session.auth = UnifiControllerAuth("user", "password", "ctrl.example")
+    session.auth = UnifiControllerAuth(
+        "user", "password", "ctrl.example", max_service_response_bytes=64
+    )
+    if outcome != "success":
+        with pytest.raises(RequestException):
+            session.get(ORIGIN + "/resource")
+        assert pool.pool.qsize() == 1
     result = session.get(ORIGIN + "/resource")
     assert result.status_code == 200
-    assert len(connections) == 3
-    assert connections[0] is connections[1] is connections[2]
+    assert len(connections) == len(initial) + (0 if outcome == "success" else 3)
+    if outcome == "success":
+        assert connections[0] is connections[1] is connections[2]
     assert pool.pool.qsize() == 1
+    session.close()
     pool.close()
+
+
+@pytest.mark.parametrize("cookie_path", ["/", "/proxy/network", "/api/auth"])
+def test_retry_requires_cookie_for_original_path(cookie_path):
+    session, auth, adapter = setup_session(
+        [
+            reply(401, payload=b"original challenge"),
+            reply(cookie=f"session=NEW; Path={cookie_path}"),
+            reply(),
+        ]
+    )
+    seed(auth, session)
+    result = session.post(ORIGIN + "/proxy/network/resource", stream=True)
+    applicable = cookie_path != "/api/auth"
+    assert result.status_code == (200 if applicable else 401)
+    assert len(adapter.sent) == (3 if applicable else 2)
+    if applicable:
+        assert adapter.sent[-1][1]["Cookie"] == "preference=keep; session=NEW"
+    else:
+        assert result.content == b"original challenge"
+    assert adapter.responses[0].raw.released
+    assert adapter.responses[1].raw.released
+    result.close()
+
+
+def test_concurrent_paths_share_login_but_check_their_own_cookie_scope():
+    auth = UnifiControllerAuth("user", "password", "ctrl.example")
+    adapter = ScriptedAdapter([])
+    barrier = threading.Barrier(2)
+    login_requests = []
+    retries = []
+
+    def send(request, **kwargs):
+        if request.url.endswith(auth.AUTH_URL):
+            login_requests.append(request.url)
+            specification = reply(cookie="session=NEW; Path=/proxy/network")
+        elif "session=NEW" in request.headers.get("Cookie", ""):
+            retries.append(request.url)
+            specification = reply()
+        else:
+            barrier.wait(timeout=5)
+            specification = reply(401, payload=b"challenge")
+        status, headers, payload = specification
+        response = requests.Response()
+        response.status_code = status
+        response.headers.update(headers)
+        response.request = request
+        response.url = request.url
+        response.connection = adapter
+        response.raw = TrackingBody(payload, headers)
+        extract_cookies_to_jar(response.cookies, request, response.raw)
+        return response
+
+    adapter.send = send
+    sessions = [requests.Session(), requests.Session()]
+    requests_to_send = []
+    for session, path in zip(sessions, ["/proxy/network/resource", "/other"]):
+        session.trust_env = False
+        session.mount("https://", adapter)
+        session.auth = auth
+        requests_to_send.append(
+            session.prepare_request(requests.Request("GET", ORIGIN + path))
+        )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(session.send, request, stream=True)
+            for session, request in zip(sessions, requests_to_send)
+        ]
+        results = [future.result(timeout=5) for future in futures]
+    assert [response.status_code for response in results] == [200, 401]
+    assert results[1].content == b"challenge"
+    assert len(login_requests) == 1
+    assert retries == [ORIGIN + "/proxy/network/resource"]
+    for response in results:
+        response.close()
+
+
+@pytest.mark.parametrize(
+    "category",
+    [
+        requests.exceptions.SSLError,
+        requests.exceptions.ConnectTimeout,
+        requests.exceptions.ReadTimeout,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.ChunkedEncodingError,
+        ValueError,
+    ],
+)
+def test_login_errors_drop_sensitive_objects_for_first_and_waiting_callers(category):
+    session, auth, adapter = setup_session([])
+    original_send = adapter.send
+    failures = []
+    challenges = []
+    prepared = [
+        session.prepare_request(requests.Request("GET", ORIGIN + "/resource"))
+        for _ in range(2)
+    ]
+
+    def send(request, **kwargs):
+        if request.url.endswith(auth.AUTH_URL):
+            response = requests.Response()
+            response.request = request
+            error = category("synthetic-password")
+            error.request = request
+            error.response = response
+            error.__cause__ = RuntimeError("synthetic-password")
+            error.__context__ = RuntimeError("synthetic-password")
+            raise error
+        return original_send(request, **kwargs)
+
+    adapter.send = send
+    adapter.replies = iter([reply(401), reply(401)])
+    for request in prepared:
+        challenges.append(adapter.send(request))
+    for request, challenge in zip(prepared, challenges):
+        with pytest.raises(category) as caught:
+            requests.hooks.dispatch_hook("response", request.hooks, challenge)
+        failures.append(caught.value)
+        assert getattr(caught.value, "request", None) is None
+        assert getattr(caught.value, "response", None) is None
+        assert caught.value.__cause__ is None
+        assert caught.value.__context__ is None
+        assert "synthetic-password" not in str(caught.value)
+        assert challenge.raw.released
+    assert failures[0] is not failures[1]
+    assert auth._login_error is category
+    adapter.send = original_send
+    adapter.replies = iter([reply(401), reply(cookie="session=NEW; Path=/"), reply()])
+    assert session.get(ORIGIN + "/resource").status_code == 200
+    assert auth._login_error is None
+
+
+@pytest.mark.parametrize("phase", ["challenge", "login"])
+@pytest.mark.parametrize("size", [7, 8, 9])
+def test_service_body_limit_boundaries_and_recovery(phase, size):
+    session, auth, adapter = setup_session(
+        [
+            reply(401, payload=b"x" * (size if phase == "challenge" else 2)),
+            reply(cookie="session=NEW; Path=/", payload=b"x" * size),
+            reply(),
+        ],
+        max_service_response_bytes=8,
+    )
+    if size > 8:
+        with pytest.raises(RequestException):
+            session.get(ORIGIN + "/resource", stream=True)
+        assert adapter.responses[-1].raw.closed
+        assert adapter.responses[-1].raw.released
+        adapter.replies = iter(
+            [reply(401), reply(cookie="session=NEW; Path=/"), reply()]
+        )
+        result = session.get(ORIGIN + "/next")
+    else:
+        result = session.get(ORIGIN + "/resource", stream=True)
+        assert result.history[0].content == b"x" * (size if phase == "challenge" else 2)
+    assert result.status_code == 200
+    assert all(
+        options["stream"] is True
+        for sent, options in zip(adapter.sent, adapter.options)
+        if sent[0].endswith(auth.AUTH_URL)
+    )
+    result.close()
+
+
+@pytest.mark.parametrize("phase", ["challenge", "login"])
+def test_service_body_deadline_closes_response_and_allows_next_attempt(
+    monkeypatch, phase
+):
+    from requests_unifi_auth import auth as auth_module
+
+    session, auth, adapter = setup_session(
+        [reply(401), reply(cookie="session=NEW; Path=/"), reply()],
+        service_response_timeout=1,
+    )
+    clock = [0.0]
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: clock[0])
+    original_send = adapter.send
+
+    def send(request, **kwargs):
+        response = original_send(request, **kwargs)
+        if request.url.endswith(auth.AUTH_URL) == (phase == "login"):
+            original_stream = response.raw.stream
+
+            def slow_stream(*args, **kwargs):
+                for chunk in original_stream(*args, **kwargs):
+                    clock[0] += 2
+                    yield chunk
+
+            response.raw.stream = slow_stream
+        return response
+
+    adapter.send = send
+    with pytest.raises(requests.exceptions.Timeout):
+        session.get(ORIGIN + "/resource")
+    assert adapter.responses[-1].raw.closed
+    assert adapter.responses[-1].raw.released
+    adapter.send = original_send
+    adapter.replies = iter([reply(401), reply(cookie="session=NEW; Path=/"), reply()])
+    assert session.get(ORIGIN + "/next").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_service_response_bytes": 0},
+        {"max_service_response_bytes": True},
+        {"max_service_response_bytes": 1.5},
+        {"service_response_timeout": 0},
+        {"service_response_timeout": True},
+        {"service_response_timeout": float("inf")},
+        {"service_response_timeout": float("nan")},
+    ],
+)
+def test_service_response_limits_reject_invalid_configuration(kwargs):
+    with pytest.raises(ValueError):
+        UnifiControllerAuth("user", "password", "ctrl.example", **kwargs)

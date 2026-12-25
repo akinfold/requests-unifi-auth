@@ -9,13 +9,12 @@ from urllib.parse import urlparse
 
 import pytest
 import requests
-import urllib3
 
 from requests_unifi_auth import UnifiControllerAuth
 from requests_unifi_auth import __version__ as PACKAGE_VERSION
 
 from .config import E2ESettings, load_e2e_settings, missing_config_message
-from .diagnostics import DiagnosticsCollector
+from .diagnostics import DiagnosticsCollector, sanitize_version
 from .gating import e2e_run_is_complete
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -61,12 +60,6 @@ def diagnostics(e2e_config: E2ESettings) -> Iterator[DiagnosticsCollector]:
     yield collector
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _disable_insecure_warnings(e2e_config: E2ESettings) -> None:
-    if not e2e_config.verify_ssl:
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-
 @pytest.fixture
 def base_url(e2e_config: E2ESettings) -> str:
     host = e2e_config.host
@@ -77,7 +70,7 @@ def base_url(e2e_config: E2ESettings) -> str:
 
 
 @pytest.fixture
-def verify_ssl(e2e_config: E2ESettings) -> bool:
+def verify_ssl(e2e_config: E2ESettings) -> bool | str:
     return e2e_config.verify_ssl
 
 
@@ -99,7 +92,7 @@ def session(auth: UnifiControllerAuth) -> Iterator[requests.Session]:
 def probe_versions(
     session: requests.Session,
     base_url: str,
-    verify_ssl: bool,
+    verify_ssl: bool | str,
     diagnostics: DiagnosticsCollector,
 ) -> Dict[str, Optional[str]]:
     """Best-effort UniFi Network / OS version discovery (read-only)."""
@@ -167,6 +160,8 @@ def probe_versions(
                 f"gateway version probe failed: {type(exc).__name__}"
             )
 
+    network_version = sanitize_version(network_version)
+    os_version = sanitize_version(os_version)
     diagnostics.network_version = network_version
     diagnostics.os_version = os_version
     return {"network_version": network_version, "os_version": os_version}
@@ -182,8 +177,12 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):  # type
     state["phase_outcomes"].setdefault(item.name, {})[report.when] = report.outcome
     if report.when == "call":
         state["ran"] = True
+    report.sections.clear()
     if report.failed:
         state["failed"] = True
+        report.longrepr = (
+            "E2E operation failed; review the protected diagnostic summary."
+        )
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
@@ -205,8 +204,14 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     collected = {item.name for item in session.items if "e2e" in item.keywords}
     if not e2e_run_is_complete(state, collected, exitstatus):
         if isinstance(collector, DiagnosticsCollector):
-            path = collector.write()
-            print(f"\n[e2e] Wrote redacted diagnostics to {path}")
+            try:
+                collector.write()
+            except Exception:  # noqa: BLE001 - diagnostics must not hide the test outcome
+                print("\n[e2e] Could not save the protected diagnostic summary.")
+            else:
+                print(
+                    "\n[e2e] Wrote the protected diagnostic summary to e2e-diagnostics.md."
+                )
             print("[e2e] Suggested GitHub issue body:\n")
             print(collector.issue_body())
         return
@@ -219,16 +224,16 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     try:
         from update_compatibility import update_compatibility_file
 
-        path = update_compatibility_file(
+        update_compatibility_file(
             package_version=PACKAGE_VERSION,
             network_version=str(network),
             os_version=str(os_ver),
-            notes="e2e",
+            mode="full" if state.get("write_enabled") else "read-only",
         )
-        print(f"\n[e2e] Updated compatibility matrix: {path}")
+        print("\n[e2e] Updated COMPATIBILITY.md and the UniFi Network badge.")
         print("[e2e] Commit COMPATIBILITY.md when ready.")
-    except Exception as exc:  # noqa: BLE001
-        print(f"\n[e2e] Failed to update COMPATIBILITY.md: {exc}")
+    except Exception:  # noqa: BLE001 - never print arbitrary file errors
+        print("\n[e2e] Failed to update compatibility output; inspect the local files.")
 
 
 @pytest.fixture(scope="session", autouse=True)

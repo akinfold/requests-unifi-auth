@@ -9,7 +9,9 @@ protection. For a command-line client, see
 
 ## Installation
 
-Use Python 3.10 or later. pip installs Requests and idna with the package.
+Use Python 3.10 or later. pip installs Requests, idna, and `urllib3>=2.8.1`.
+This guide covers the source tree. Check the [changelog](https://github.com/akinfold/requests-unifi-auth/blob/main/CHANGELOG.md)
+for differences from the latest published version.
 
 ```bash
 python -m pip install requests-unifi-auth
@@ -23,11 +25,12 @@ for changes to Python support, controller addresses, and request retries.
 
 1. Send a request to the configured controller. A `401` challenge triggers a
    username and password login at `POST /api/auth/login`. A `403` does not.
-2. Login requires HTTP `200` and an unexpired cookie that applies to the login
-   URL. If the controller rejects the login, you get the original `401`.
-3. After login, the handler retries the original request once and returns that
-   response, even if it is another `401`. The cookie may not cover the requested
-   path, and the account still needs permission to use it.
+2. Login requires HTTP `200` and an unexpired cookie. Each waiting request
+   checks the new cookies against its own URL. If login fails or no new
+   cookie matches the requested path, you get the original readable `401`.
+3. With a matching cookie the handler retries once and returns that response,
+   even if it is another `401`. For example, a cookie restricted to
+   `/api/auth` does not permit a retry for `/proxy/network/resource`.
 
 The request body must be replayable. Network errors and unsafe redirects
 can raise exceptions. See [Security and request behavior](https://github.com/akinfold/requests-unifi-auth/blob/main/README.md#security-and-request-behavior)
@@ -117,14 +120,23 @@ across concurrent requests. Requests does not guarantee that sharing one
 
 `Response.history` excludes the internal login response. Requests may also
 omit the handled `401` from a redirect chain. Do not rely on history to count
-logins. Exceptions can reference requests containing credentials. Keep
-request bodies, cookies, tokens, and raw tracebacks private.
+logins. On a login transport error, each caller receives a separate exception
+with a generic message. The handler preserves common TLS, timeout, and
+connection error categories and omits the login request and response.
+Keep local variables, bodies, cookies, tokens, and raw tracebacks private.
 
 ### Python API
 
 For normal use, assign `UnifiControllerAuth(username, password, controller_netloc)`
 to `Session.auth`. Requests calls the handler and registers its response hook
 automatically. Use `auth.is_controller_url(url)` to check an origin.
+
+The optional constructor arguments `max_service_response_bytes` (default
+1,048,576) and `service_response_timeout` (default 30 seconds) bound each
+challenge, login reply, or rejected redirect read by the handler. Bytes are
+counted after decompression. The time limit is checked between chunks and at
+the end of the body. Also set a Requests timeout for blocked network reads.
+These limits do not bound the final application download.
 
 The following methods support the Requests integration. You do not need to
 call them around a session request.
@@ -150,10 +162,10 @@ authentication checks. Traffic routes and the CLI need separate checks.
 Start with the [offline tests](https://github.com/akinfold/requests-unifi-auth/blob/main/docs/testing.md#run-the-offline-suite).
 Before you use the [example configuration](https://github.com/akinfold/requests-unifi-auth/blob/main/e2e.config.example.env),
 read the [live test setup](https://github.com/akinfold/requests-unifi-auth/blob/main/docs/testing.md#prepare-for-live-tests).
-The template and setup prompt default to disabled certificate verification.
-Use a trusted certificate and set `UNIFI_E2E_VERIFY_SSL=true`. Start with
-`UNIFI_E2E_SKIP_WRITE=true`. Review the matrix and badge changes before
-committing them.
+Certificate verification is enabled by default. For a private CA, set
+`UNIFI_E2E_CA_BUNDLE` to the PEM bundle path. Keep the host, user, and
+password together in one profile. Start with `UNIFI_E2E_SKIP_WRITE=true`.
+Review the matrix and badge changes before committing them.
 
 ## Report a problem
 

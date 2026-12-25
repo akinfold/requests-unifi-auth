@@ -44,10 +44,7 @@ def test_login_on_401_then_authenticated_get(
     )
     diagnostics.notes.append("login-on-401 path produced an authenticated response")
 
-    versions = probe_versions(session, base_url, verify_ssl, diagnostics)
-    diagnostics.notes.append(
-        f"probed network={versions.get('network_version')!r} os={versions.get('os_version')!r}"
-    )
+    probe_versions(session, base_url, verify_ssl, diagnostics)
 
 
 def test_session_reuses_cookies_without_relogin(

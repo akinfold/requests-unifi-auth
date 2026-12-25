@@ -1,6 +1,5 @@
-# Bump version on main only. Does not tag or publish.
-# After this succeeds: git tag vX.Y.Z && git push origin vX.Y.Z
-name: Bump version
+# Prepare a version patch for manual review. Never push, tag, or publish.
+name: Propose version
 
 on:
   workflow_dispatch:
@@ -15,36 +14,38 @@ on:
           - minor
           - patch
 
+permissions:
+  contents: read
+
 jobs:
-  bump:
+  propose:
     if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
-    permissions:
-      contents: write
     steps:
-      - name: Checkout the code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
 
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
-      - name: Configure git identity
+      - name: Prepare and validate the version patch
+        env:
+          BUMP_TYPE: ${{ inputs.bump-type }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          uvx bump-my-version==0.29.0 bump --no-commit --no-tag "$BUMP_TYPE"
+          python scripts/check_version_patch.py "$BUMP_TYPE"
 
-      - name: Bump version
-        id: bump
-        run: |
-          previous=$(uvx bump-my-version==0.29.0 show current_version)
-          uvx bump-my-version==0.29.0 bump "${{ inputs.bump-type }}"
-          current=$(uvx bump-my-version==0.29.0 show current_version)
-          echo "previous-version=${previous}" >> "$GITHUB_OUTPUT"
-          echo "current-version=${current}" >> "$GITHUB_OUTPUT"
-          echo "bumped=true" >> "$GITHUB_OUTPUT"
-
-      - name: Push version commit
-        run: |
-          git push
-          echo "Bumped ${{ steps.bump.outputs.previous-version }} → ${{ steps.bump.outputs.current-version }}."
-          echo "Publish with: git tag v${{ steps.bump.outputs.current-version }} && git push origin v${{ steps.bump.outputs.current-version }}"
+      - name: Upload the proposal
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: version-proposal-${{ github.sha }}
+          path: |
+            version.patch
+            version.json
+          if-no-files-found: error
+          retention-days: 7

@@ -5,6 +5,15 @@ See the [tags](https://github.com/akinfold/requests-unifi-auth/tags) for earlier
 
 ## Unreleased
 
+- Require `urllib3>=2.8.1` and bound decoded service responses to 1 MiB and
+  30 seconds by default. Both limits are configurable.
+- Give each caller a separate login error without the credential-bearing
+  request, response, or original exception chain.
+- Return the original `401` when no login cookie matches the requested path.
+- Verify TLS by default in live tests. Keep credentials in one profile, limit
+  diagnostic output, and check object ownership before cleanup.
+- Track read-only and full test dates separately in the compatibility matrix.
+
 - Added a read-only quick start and a separate example for updating a traffic
   route by ID.
 - Clarified live test permissions, certificate verification, and the difference

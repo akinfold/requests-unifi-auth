@@ -68,8 +68,16 @@ def _format_row(
     )
 
 
+def _safe_version(value: str) -> str:
+    return (
+        value if re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}", value) else "unknown"
+    )
+
+
 def _version_key(version: str) -> Optional[Tuple[int, ...]]:
-    parts = version.strip().split(".")
+    if _safe_version(version) == "unknown":
+        return None
+    parts = version.split(".")
     if not parts or any(not part.isdigit() for part in parts):
         return None
     return tuple(int(part) for part in parts)
@@ -97,7 +105,7 @@ def write_unifi_network_badge(
     payload = {
         "schemaVersion": 1,
         "label": "UniFi Network",
-        "message": network_version,
+        "message": _safe_version(network_version),
         "color": "blue",
     }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -123,15 +131,24 @@ def update_compatibility_file(
     os_version: str = "unknown",
     result: str = "pass",
     notes: str = "e2e",
+    mode: Optional[str] = None,
     path: Path = COMPATIBILITY_PATH,
     badge_path: Path = BADGE_PATH,
     date: Optional[str] = None,
 ) -> Path:
+    if result != "pass":
+        raise ValueError("Only successful e2e runs can update compatibility")
+    mode = mode if mode is not None else notes
+    if mode not in {"read-only", "full", "e2e", "write + cleanup"}:
+        raise ValueError("Invalid compatibility mode")
+    notes = mode
     date = date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    network_version = network_version.strip() or "unknown"
-    os_version = os_version.strip() or "unknown"
-    package_version = package_version.strip()
-    notes = notes.replace("|", "/").strip()
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+        raise ValueError("Invalid compatibility date")
+    datetime.strptime(date, "%Y-%m-%d")
+    network_version = _safe_version(network_version)
+    os_version = _safe_version(os_version)
+    package_version = _safe_version(package_version)
 
     if path.exists():
         text = path.read_text(encoding="utf-8")
@@ -151,7 +168,7 @@ def update_compatibility_file(
     new_row = _format_row(
         package_version, network_version, os_version, date, result, notes
     )
-    key = (package_version, network_version, os_version)
+    key = (package_version, network_version, os_version, mode)
     updated = False
     new_rows: List[str] = []
     for row in rows:
@@ -163,6 +180,7 @@ def update_compatibility_file(
             match.group("package").strip(),
             match.group("network").strip(),
             match.group("os").strip(),
+            match.group("notes").strip(),
         )
         if row_key == key:
             new_rows.append(new_row)
@@ -211,7 +229,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--network-version", required=True)
     parser.add_argument("--os-version", default="unknown")
     parser.add_argument("--notes", default="e2e")
-    parser.add_argument("--result", default="pass")
+    parser.add_argument("--result", default="pass", choices=["pass"])
+    parser.add_argument("--mode", choices=["read-only", "full"])
     args = parser.parse_args(argv)
     path = update_compatibility_file(
         package_version=args.package_version,
@@ -219,6 +238,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         os_version=args.os_version,
         result=args.result,
         notes=args.notes,
+        mode=args.mode,
     )
     print(path)
     if BADGE_PATH.exists():

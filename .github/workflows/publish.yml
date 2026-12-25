@@ -1,17 +1,40 @@
-# Publish on semver tag push: test → build → PyPI → GitHub Release.
-# Bump the version on main first, then: git tag vX.Y.Z && git push origin vX.Y.Z
+# Release only a checked tag. See scripts/release_check.py for validation.
 name: Publish
 
 on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  source-check:
+    runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Check tag, source version, and main history
+        id: source
+        run: python scripts/release_check.py source
+
   test:
+    needs: source-check
     runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
     strategy:
       fail-fast: false
@@ -19,6 +42,9 @@ jobs:
         python-version: ["3.10", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -40,16 +66,15 @@ jobs:
       - name: Check Ruff formatting
         run: uv run ruff format --check .
 
-      - name: Verify tag matches project version
-        run: |
-          project_version="$(uv run python -c 'from importlib.metadata import version; from requests_unifi_auth import __version__; installed = version("requests-unifi-auth"); assert installed == __version__, f"metadata {installed} != module {__version__}"; print(installed)')"
-          test "${GITHUB_REF_NAME#v}" = "$project_version"
 
   build:
     runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
-    needs: test
+    needs: [source-check, test]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -59,17 +84,42 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install build
-          python -m build
+          python -m build --outdir release/dist
+          python scripts/release_check.py artifacts
 
       - name: Upload distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-${{ github.ref_name }}
-          path: dist/
+          name: release-${{ github.ref_name }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+
+  release-check:
+    runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
+    needs: [source-check, build]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Download the accepted build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ github.ref_name }}
+          path: release/
+
+      - name: Verify source, file hashes, and isolated installations
+        run: python scripts/release_check.py verify --install
 
   pypi-publish:
     runs-on: ubuntu-latest
-    needs: build
+    needs: release-check
     permissions:
       contents: read
       id-token: write
@@ -80,16 +130,18 @@ jobs:
       - name: Retrieve release distributions
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist-${{ github.ref_name }}
-          path: dist/
+          name: release-${{ github.ref_name }}
+          path: release/
 
       - name: Publish release distributions to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: release/dist/
 
   github-release:
     runs-on: ubuntu-latest
     needs:
-      - build
+      - release-check
       - pypi-publish
     permissions:
       contents: write
@@ -97,12 +149,14 @@ jobs:
       - name: Retrieve release distributions
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist-${{ github.ref_name }}
-          path: dist/
+          name: release-${{ github.ref_name }}
+          path: release/
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          files: dist/*
+          files: |
+            release/dist/*
+            release/manifest.json
           generate_release_notes: true
           fail_on_unmatched_files: true

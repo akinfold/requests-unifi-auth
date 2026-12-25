@@ -18,20 +18,22 @@ local account with read access to Network on the `default` site. Do not use
 an owner or Super Admin account. The suite deliberately tries one incorrect
 password. Check your account lockout policy before running it.
 
-**Enable certificate verification before you send credentials.** Use HTTPS
-with a certificate trusted by Requests. The setup prompt and
-[example configuration](../e2e.config.example.env) default to disabled
-verification. The live suite suppresses insecure certificate warnings.
-Set `UNIFI_E2E_VERIFY_SSL=true`. This option takes a boolean, not a path.
-If your controller uses a private CA, configure Requests to trust its PEM
-bundle with `REQUESTS_CA_BUNDLE` before you run pytest.
+Certificate verification is enabled by default in the loader, setup script,
+and [example configuration](../e2e.config.example.env). Use HTTPS with a
+certificate trusted by Requests. For a private CA, set `UNIFI_E2E_CA_BUNDLE`
+to a PEM bundle path in the selected profile. The script prompts for this
+optional path. `REQUESTS_CA_BUNDLE` is also supported through Requests.
+`UNIFI_E2E_VERIFY_SSL` takes a strict boolean. Explicitly setting it to `false`
+emits a warning; do not disable verification when sending credentials to an
+untrusted endpoint. The suite suppresses the dependency's warning containing
+the host, while retaining the safe configuration warning.
 
 ### Create a private profile
 
 Use a private directory outside the clone and any synced folder. The setup
 script prompts for the host, username, password, TLS verification, and
-permission to write. Enter your own `host[:port]`, answer `true` for TLS
-verification, and leave writes disabled. The script can enable writes at
+permission to write. Enter your own `host[:port]`, keep TLS
+verification enabled, and leave writes disabled. The script can enable writes at
 setup time if you choose that option.
 
 ```bash
@@ -44,11 +46,19 @@ owner. Open it privately to confirm the host, account, and flags. Avoid
 printing or sourcing the file.
 
 A variable set before a command applies only to that command. Pass the same
-`UNIFI_E2E_CONFIG` path again when running pytest. If the selected file is
-missing, the loader can fall back to `$XDG_CONFIG_HOME/requests-unifi-auth/e2e.env`
-or, when XDG is unset, `$HOME/.config/requests-unifi-auth/e2e.env`.
-Nonempty environment variables override individual file values. An old host
-override can send credentials to a different controller.
+`UNIFI_E2E_CONFIG` path again when running pytest. An explicit profile that is
+missing or unsafe causes an error; the loader never falls back to another
+profile. Without an explicit path, the default is
+`$XDG_CONFIG_HOME/requests-unifi-auth/e2e.env` or
+`$HOME/.config/requests-unifi-auth/e2e.env` when XDG is unset.
+
+Provide the host, username, and password together from one file or as a
+complete set of environment variables. A partial environment set is rejected.
+A complete environment set does not inherit TLS or write settings from a
+file. Environment flags can override the selected file, but
+`UNIFI_E2E_SKIP_WRITE=true` in either source forbids writes. Unknown boolean
+values cause an error before any request. Host values must identify an HTTPS
+origin without embedded credentials, a path, query parameters, or a fragment.
 
 ## Run the read-only checks
 
@@ -89,7 +99,14 @@ groups on the test site. The following command enables writes for this run.
 ```
 
 Expect five passes. The write test creates an unassigned group, renames it,
-deletes it, and checks for its expected names. Check the controller for a
+deletes it, and checks for its known ID and both expected names in the full
+collection. A preflight inventory excludes existing names and IDs from
+recovery. If a create response is lost, cleanup can recover a single new
+object under the unique test name. Multiple matches, incomplete inventory,
+or uncertain ownership fail cleanup without deleting candidates. A surviving
+known ID fails verification even if its name changed. This check depends on
+the endpoint returning a complete inventory; advertised pagination or an
+inconsistent total is rejected. Check the controller for a
 leftover group, especially after an interruption or a cleanup error. Confirm
 its identity before removing it. Revoke any extra permissions after the test.
 
@@ -107,8 +124,14 @@ If a run is incomplete, pytest may write `e2e-diagnostics.md` and print a
 suggested issue body. This can happen even after a successful subset of the
 tests. An early exit may leave an older file in place. Check its timestamp.
 
-**Keep both the file and the suggested text private.** Redaction can leave
-identifiers in URL paths and other environment details. For a
+The report uses route templates, numeric versions of bounded length, known
+operation labels, and header-presence flags. Unknown paths and versions are
+reported as unavailable; object IDs and raw exception text are omitted.
+Diagnostic files are replaced atomically with mode `0600`. Failed live-test
+reports omit raw tracebacks and captured output. The report is a bounded
+summary, not a full log or proof that an interrupted operation did not run.
+
+**Keep both the file and the suggested text private until reviewed.** For a
 [live test report](https://github.com/akinfold/requests-unifi-auth/issues/new?template=e2e-failure.md),
 write a short reproduction with synthetic values and status codes. For a
 possible vulnerability, [report privately](../SECURITY.md).

@@ -11,8 +11,11 @@ compatibility with the traffic route API or [uictlapi](https://github.com/akinfo
 - **read-only** covers login after a `401`, reuse of session cookies,
   rejection of a wrong password, and CSRF handling on a prepared `POST`.
   The suite sends login requests but does not send that prepared `POST`.
-- **write + cleanup** also covers creating, renaming, and deleting a
-  temporary user group. The cleanup check looks for the expected names.
+- **full** also covers creating, renaming, and deleting a temporary user
+  group, followed by verification of known IDs and both expected names in a
+  complete inventory. Ambiguous ownership or incomplete inventory fails the run.
+- **write + cleanup** is a historical result. It covers creating, renaming,
+  and deleting a temporary user group. The cleanup check looks for the expected names.
   It cannot rule out a group that survives under another name.
 - **e2e** alone means the run passed but the recorded result does not
   identify the mode. **unknown** in a version column means the version
@@ -37,9 +40,11 @@ disabled write test may be skipped. When writes are enabled, the write and
 cleanup checks must pass too. An incomplete selection, a test failure, or a
 nonzero exit status prevents the update.
 
-The updater replaces the row for the same three versions, writes `e2e` in
-Notes for either mode, and recalculates the badge. It can overwrite a previous
-write result with a read-only result. Review both files before committing.
-Record the verified mode in Notes. If the same versions passed in both modes,
-keep the earlier mode and its UTC date in the same cell as well. Leave `e2e`
-alone when the mode is unknown. Publish only the results you can confirm.
+The updater records a separate row and UTC date for each mode and version
+combination. A new `read-only` result does not replace a `full` result, or the
+reverse. Repeating the same mode updates its date. Historical `e2e` and
+`write + cleanup` rows retain their original meaning; they do not establish
+the newer cleanup guarantee. A failed or incomplete run changes neither the
+matrix nor the badge. The badge still shows the highest tested numeric Network
+version from any passing mode, including read-only and historical results.
+Review both files before committing. Publish only results you can confirm.
