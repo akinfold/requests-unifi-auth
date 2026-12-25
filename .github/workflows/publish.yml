@@ -53,9 +53,14 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: ${{ matrix.python-version }}
 
       - name: Install project
         run: uv sync --all-extras --dev
+
+      - name: Show Python version
+        run: uv run python -V
 
       - name: Run tests
         run: uv run pytest --cov --cov-report json

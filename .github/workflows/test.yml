@@ -1,19 +1,27 @@
 name: Run Tests
-on: [push, pull_request, workflow_dispatch]
+
+on:
+  push:
+    branches-ignore:
+      - "dependabot/**"
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
+    # Fork pull requests must use GitHub-hosted runners.
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-latest"]' || '["self-hosted", "linux", "x64", "requests-auth-ephemeral"]') }}
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.13"]
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -25,65 +33,40 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # Install
       - name: Install project
         run: uv sync --all-extras --dev
 
-      # Test
+      - name: Show Python version
+        run: uv run python -V
+
       - name: Run tests
-        run: |
-          uv run pytest --cov --cov-report json
+        run: uv run pytest --cov --cov-report term-missing --cov-report json --cov-report xml
 
       - name: Check Ruff
+        if: ${{ !cancelled() }}
         run: uv run ruff check .
 
       - name: Check Ruff formatting
+        if: ${{ !cancelled() }}
         run: uv run ruff format --check .
 
-  coverage-badge:
-    if: >-
-      github.event_name == 'push' &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+  build:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: test
     runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
 
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-
-      - name: Install project
-        run: uv sync --all-extras --dev
-
-      - name: Generate coverage data
-        run: uv run pytest --cov --cov-report json
-
-      - name: Build coverage badge
-        run: >-
-          uv run python scripts/build_coverage_badge.py
-          coverage.json pages/badges/coverage.svg
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: pages
+          python-version: "3.13"
 
-  deploy-pages:
-    needs: coverage-badge
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy coverage badge
-        id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - name: Build distributions without publishing
+        run: uv build
