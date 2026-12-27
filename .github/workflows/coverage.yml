@@ -33,10 +33,9 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.14.0"
-          python-version: "3.13"
 
       - name: Install project
-        run: uv sync --all-extras --dev --python 3.13
+        run: uv sync --all-extras --dev --python "$pythonLocation/bin/python"
 
       - name: Show Python version
         run: uv run --no-sync python -V

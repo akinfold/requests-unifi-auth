@@ -62,8 +62,9 @@ def test_main_checks_do_not_publish_or_transfer_artifacts():
     assert 'python-version: ["3.10", "3.13", "3.15"]' in test_job
     assert "sys.version_info[:2]" in test_job
     assert 'version: "0.14.0"' in test_job
-    assert '--python "${{ matrix.python-version }}"' in test_job
-    assert test_job.count("python-version: ${{ matrix.python-version }}") == 2
+    assert '--python "$pythonLocation/bin/python"' in test_job
+    assert test_job.count("python-version: ${{ matrix.python-version }}") == 1
+    assert "sys.base_prefix" in test_job
     for command in ("pytest --cov", "ruff check .", "ruff format --check ."):
         assert command in test_job
     build = jobs("test.yml")["build"]
