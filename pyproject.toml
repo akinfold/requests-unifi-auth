@@ -34,7 +34,7 @@ Security = "https://github.com/akinfold/requests-unifi-auth/blob/main/SECURITY.m
 [project.optional-dependencies]
 test = [
     "pytest>=7.0.0",
-    "pytest-cov>=4.0.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.6.9",
 ]
 
