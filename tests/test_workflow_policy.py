@@ -33,13 +33,16 @@ def test_fork_pull_requests_use_hosted_runners():
         f"'{runners}') "
         "}}"
     )
+    for job in jobs("test.yml").values():
+        assert expected in job
     assert routing == expected
     assert "pull_request_target" not in workflow("test.yml")
 
 
-def test_dependabot_pushes_are_filtered_without_skipping_pull_requests():
+def test_only_main_pushes_trigger_checks_without_skipping_pull_requests():
     events = workflow("test.yml").split("permissions:", 1)[0]
-    assert '  push:\n    branches-ignore:\n      - "dependabot/**"' in events
+    assert "  push:\n    branches:\n      - main" in events
+    assert "branches-ignore:" not in events
     assert "  pull_request:\n" in events
     assert "github.actor" not in workflow("test.yml")
 
@@ -56,17 +59,24 @@ def test_main_checks_do_not_publish_or_transfer_artifacts():
     ):
         assert forbidden not in text
     test_job = jobs("test.yml")["test"]
-    assert 'python-version: ["3.10", "3.13"]' in test_job
-    assert "uv run python -V" in test_job
+    assert 'python-version: ["3.10", "3.13", "3.15"]' in test_job
+    assert "sys.version_info[:2]" in test_job
+    assert 'version: "0.14.0"' in test_job
+    assert '--python "${{ matrix.python-version }}"' in test_job
     assert test_job.count("python-version: ${{ matrix.python-version }}") == 2
     for command in ("pytest --cov", "ruff check .", "ruff format --check ."):
         assert command in test_job
     build = jobs("test.yml")["build"]
-    assert "github.ref == 'refs/heads/main'" in build
-    assert "github.event_name != 'pull_request'" in build
+    assert "    if:" not in build
     assert "needs: test" in build
     assert RUNNER_LABEL in build
     assert "run: uv build" in build or "python -m build" in build
+    assert "scripts/check_ci.py distributions" in build
+    assert "scripts/check_ci.py compatibility --counterpart .ci-counterpart" in build
+    assert "ref: main" in build
+    assert "persist-credentials: false" in build
+    assert "scripts/check_ci.py minimum" in test_job
+    assert "if: matrix.python-version == '3.10'" in test_job
 
 
 def test_coverage_publication_is_manual_and_requires_successful_tests():
