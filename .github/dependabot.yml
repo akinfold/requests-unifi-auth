@@ -4,7 +4,17 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
   - package-ecosystem: pip
+    versioning-strategy: increase-if-necessary
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      python-runtime:
+        dependency-type: production
+      python-development:
+        dependency-type: development

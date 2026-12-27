@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.13"]
+        python-version: ["3.10", "3.13", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,24 +52,26 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: ${{ matrix.python-version }}
+          version: "0.14.0"
 
       - name: Install project
-        run: uv sync --all-extras --dev
+        run: uv sync --all-extras --dev --python "$pythonLocation/bin/python"
 
       - name: Show Python version
-        run: uv run python -V
+        run: |
+          uv run --no-sync python -c 'import os, sys; assert os.path.samefile(sys.base_prefix, os.environ["pythonLocation"])'
+          uv run --no-sync python -c 'import sys; assert ".".join(map(str, sys.version_info[:2])) == "${{ matrix.python-version }}"'
 
       - name: Run tests
-        run: uv run pytest --cov --cov-report json
+        run: uv run --no-sync pytest --cov --cov-report json
 
       - name: Check Ruff
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Check Ruff formatting
-        run: uv run ruff format --check .
+        run: uv run --no-sync ruff format --check .
 
 
   build:
@@ -158,7 +160,7 @@ jobs:
           path: release/
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: |
             release/dist/*

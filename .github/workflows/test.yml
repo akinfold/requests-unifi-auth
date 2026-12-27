@@ -2,8 +2,8 @@ name: Run Tests
 
 on:
   push:
-    branches-ignore:
-      - "dependabot/**"
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.13"]
+        python-version: ["3.10", "3.13", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,31 +29,36 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: ${{ matrix.python-version }}
+          version: "0.14.0"
 
       - name: Install project
-        run: uv sync --all-extras --dev
+        run: uv sync --all-extras --dev --python "$pythonLocation/bin/python"
 
-      - name: Show Python version
-        run: uv run python -V
+      - name: Verify the selected Python version
+        run: |
+          uv run --no-sync python -c 'import os, sys; assert os.path.samefile(sys.base_prefix, os.environ["pythonLocation"])'
+          uv run --no-sync python -c 'import sys; assert ".".join(map(str, sys.version_info[:2])) == "${{ matrix.python-version }}"'
 
       - name: Run tests
-        run: uv run pytest --cov --cov-report term-missing --cov-report json --cov-report xml
+        run: uv run --no-sync pytest --cov --cov-report term-missing --cov-report json --cov-report xml
 
       - name: Check Ruff
         if: ${{ !cancelled() }}
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Check Ruff formatting
         if: ${{ !cancelled() }}
-        run: uv run ruff format --check .
+        run: uv run --no-sync ruff format --check .
+
+      - name: Test lowest direct runtime dependencies
+        if: matrix.python-version == '3.10'
+        run: uv run --no-sync python scripts/check_ci.py minimum
 
   build:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: test
-    runs-on: [self-hosted, linux, x64, requests-auth-ephemeral]
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-latest"]' || '["self-hosted", "linux", "x64", "requests-auth-ephemeral"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,10 +68,21 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          python-version: "3.13"
-
       - name: Build distributions without publishing
-        run: uv build
+        run: |
+          python -m pip install build
+          python -m build
+
+      - name: Smoke-test wheel and sdist installations
+        run: python scripts/check_ci.py distributions
+
+      - name: Check out public counterpart main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: akinfold/uictlapi
+          ref: main
+          path: .ci-counterpart
+          persist-credentials: false
+
+      - name: Run CLI compatibility tests
+        run: python scripts/check_ci.py compatibility --counterpart .ci-counterpart
