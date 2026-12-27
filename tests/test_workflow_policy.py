@@ -71,7 +71,8 @@ def test_main_checks_do_not_publish_or_transfer_artifacts():
     assert "    if:" not in build
     assert "needs: test" in build
     assert RUNNER_LABEL in build
-    assert "run: uv build" in build or "python -m build" in build
+    assert "python -m build" in build
+    assert "python -m build" in jobs("publish.yml")["build"]
     assert "scripts/check_ci.py distributions" in build
     assert "scripts/check_ci.py compatibility --counterpart .ci-counterpart" in build
     assert "ref: main" in build
