@@ -23,6 +23,7 @@ compatibility with the traffic route API or [uictlapi](https://github.com/akinfo
 
 | Package | UniFi Network | UniFi OS | Date (UTC) | Result | Notes |
 |---|---|---|---|---|---|
+| 0.3.0 | 11.1.65 | 6.0.19.36569 | 2027-01-02 | pass | read-only |
 | 0.3.0 | 11.0.104 | 6.0.19.36569 | 2026-12-01 | pass | e2e |
 | 0.3.0 | 10.6.109 | 5.1.34.34103 | 2026-11-01 | pass | e2e |
 | 0.2.1 | 10.6.106 | 5.1.33.34087 | 2026-10-01 | pass | read-only |
